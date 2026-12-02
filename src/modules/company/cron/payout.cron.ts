@@ -1,90 +1,166 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
-import { BusCompany, BusCompanyDocument } from '../../auth/schemas/bus-company.schema';
+import { PrismaService } from '../../../core/database/prisma.service';
 import { StripeConnectService } from '../../payment/services/stripe-connect.service';
-import { Transaction, TransactionDocument, TransactionType } from '../../payment/schemas/transaction.schema';
+
+export const PLATFORM_COMMISSION_RATE = 0.1;
 
 @Injectable()
 export class PayoutCronService implements OnModuleInit {
   private readonly logger = new Logger(PayoutCronService.name);
 
   constructor(
-    @InjectModel(BusCompany.name)
-    private readonly busCompanyModel: Model<BusCompanyDocument>,
-    @InjectModel(Transaction.name)
-    private readonly transactionModel: Model<TransactionDocument>,
+    private readonly prisma: PrismaService,
     private readonly stripeConnectService: StripeConnectService,
   ) {}
 
   onModuleInit() {
-    this.logger.log('PayoutCronService initialized. Nightly payout scheduled for midnight.');
+    this.logger.log(
+      'PayoutCronService initialized. Nightly hybrid payout scheduled for midnight.',
+    );
   }
 
-  // Run every day at midnight
+  calculateSplit(grossAmount: number) {
+    const gross = Number(grossAmount.toFixed(2));
+    const commission = Number((gross * PLATFORM_COMMISSION_RATE).toFixed(2));
+    const net = Number((gross - commission).toFixed(2));
+    return { gross, commission, net };
+  }
+
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
-  async handleNightlyPayout() {
-    this.logger.log('Starting nightly payout process for bus companies...');
+  async handleNightlyPayout(): Promise<{
+    processed: number;
+    stripeSettled: number;
+    bankQueued: number;
+  }> {
+    this.logger.log('Starting nightly hybrid payout process for bus companies...');
+    let processed = 0;
+    let stripeSettled = 0;
+    let bankQueued = 0;
 
     try {
-      // Find all onboarded companies with a Stripe Connect Account
-      const companies = await this.busCompanyModel.find({
-        stripeConnectAccountId: { $exists: true, $ne: null },
-        isOnboarded: true,
+      const companies = await this.prisma.busCompany.findMany({
+        where: {
+          pendingLedgerBalance: { gt: 0 },
+        },
       });
 
-      this.logger.log(`Found ${companies.length} onboarded bus companies to evaluate.`);
+      this.logger.log(
+        `Found ${companies.length} bus companies with positive pending ledger balance.`,
+      );
 
       for (const company of companies) {
-        const balance = parseFloat(company.pendingLedgerBalance?.toString() || '0');
-        if (balance <= 0) {
-          this.logger.log(`Skipping payout for company ${company.companyName} (${company._id}): balance is ${balance}`);
-          continue;
+        const balance = Number(company.pendingLedgerBalance ?? 0);
+        if (balance <= 0) continue;
+
+        const { gross, commission, net } = this.calculateSplit(balance);
+        const grossStr = gross.toFixed(2);
+        const commissionStr = commission.toFixed(2);
+        const netStr = net.toFixed(2);
+        const todayStr = new Date().toISOString().slice(0, 10);
+
+        const canUseStripe = Boolean(
+          company.isOnboarded &&
+            company.stripeConnectAccountId &&
+            !company.stripeConnectAccountId.startsWith('acct_123fake'),
+        );
+
+        if (canUseStripe && company.stripeConnectAccountId) {
+          const idempotencyKey = `payout_${company.id}_${todayStr}_${Date.now()}`;
+          try {
+            const transfer = await this.stripeConnectService.createTransfer(
+              net,
+              company.stripeConnectAccountId,
+              `Daily net payout (90%) for ${company.companyName} - Date: ${todayStr}`,
+              { idempotencyKey },
+            );
+
+            await this.prisma.$transaction(async (tx) => {
+              await tx.busCompany.update({
+                where: { id: company.id },
+                data: { pendingLedgerBalance: { decrement: grossStr } },
+              });
+
+              await tx.payout.create({
+                data: {
+                  companyId: company.id,
+                  method: 'STRIPE_CONNECT',
+                  status: 'SETTLED',
+                  grossAmount: grossStr,
+                  platformCommission: commissionStr,
+                  netPayoutAmount: netStr,
+                  stripeTransferId: transfer.id,
+                  settledAt: new Date(),
+                },
+              });
+
+              await tx.transaction.create({
+                data: {
+                  type: 'COMPANY_PAYOUT',
+                  paymentProvider: 'STRIPE',
+                  status: 'SUCCEEDED',
+                  amount: netStr,
+                  companyId: company.id,
+                  stripeTransferId: transfer.id,
+                },
+              });
+            });
+
+            processed++;
+            stripeSettled++;
+            this.logger.log(
+              `Stripe payout settled for ${company.companyName}: Gross LKR ${grossStr}, Fee LKR ${commissionStr}, Net LKR ${netStr}`,
+            );
+            continue;
+          } catch (error: any) {
+            this.logger.warn(
+              `Stripe payout failed for ${company.companyName}; falling back to BANK_TRANSFER queue: ${error.message}`,
+            );
+          }
         }
 
-        this.logger.log(`Processing payout of LKR ${balance} for company ${company.companyName} (${company._id}) to Stripe account ${company.stripeConnectAccountId}`);
-
-        // Generate a unique idempotency key based on company ID and today's date
-        const todayStr = new Date().toISOString().slice(0, 10);
-        const idempotencyKey = `payout_${company._id.toString()}_${todayStr}`;
-
         try {
-          // 1. Create the transfer on Stripe
-          const transfer = await this.stripeConnectService.createTransfer(
-            balance,
-            company.stripeConnectAccountId,
-            `Daily payout for ${company.companyName} - Date: ${todayStr}`,
-            { idempotencyKey },
-          );
+          await this.prisma.$transaction(async (tx) => {
+            await tx.busCompany.update({
+              where: { id: company.id },
+              data: { pendingLedgerBalance: { decrement: grossStr } },
+            });
 
-          this.logger.log(`Stripe transfer successful for ${company.companyName}. Transfer ID: ${transfer.id}`);
-
-          // 2. Deduct the transferred balance atomically in the database
-          await this.busCompanyModel.findByIdAndUpdate(
-            company._id,
-            { $inc: { pendingLedgerBalance: -balance } },
-          );
-
-          // 3. Record the payout transaction in our ledger
-          const tx = new this.transactionModel({
-            type: TransactionType.COMPANY_PAYOUT,
-            amount: Types.Decimal128.fromString(balance.toString()),
-            companyId: company._id,
-            stripeTransferId: transfer.id,
+            await tx.payout.create({
+              data: {
+                companyId: company.id,
+                method: 'BANK_TRANSFER',
+                status: 'PENDING',
+                grossAmount: grossStr,
+                platformCommission: commissionStr,
+                netPayoutAmount: netStr,
+              },
+            });
           });
-          await tx.save();
 
-          this.logger.log(`Payout transaction recorded successfully for ${company.companyName}`);
-        } catch (error) {
-          this.logger.error(`Failed to process payout for ${company.companyName}: ${error.message}`, error.stack);
-          // We don't throw an error here, so we can attempt payouts for other companies
+          processed++;
+          bankQueued++;
+          this.logger.log(
+            `Queued PENDING bank transfer for ${company.companyName}: Gross LKR ${grossStr}, Fee LKR ${commissionStr}, Net LKR ${netStr}`,
+          );
+        } catch (error: any) {
+          this.logger.error(
+            `Failed to queue payout for ${company.companyName}: ${error.message}`,
+            error.stack,
+          );
         }
       }
 
-      this.logger.log('Nightly payout process completed.');
-    } catch (error) {
-      this.logger.error(`Nightly payout cron job failed: ${error.message}`, error.stack);
+      this.logger.log(
+        `Nightly hybrid payout finished: processed=${processed}, stripeSettled=${stripeSettled}, bankQueued=${bankQueued}`,
+      );
+      return { processed, stripeSettled, bankQueued };
+    } catch (error: any) {
+      this.logger.error(
+        `Nightly payout cron job failed: ${error.message}`,
+        error.stack,
+      );
+      throw error;
     }
   }
 }

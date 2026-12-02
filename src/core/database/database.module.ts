@@ -1,25 +1,9 @@
-import { Module } from '@nestjs/common';
-import { ConfigModule, ConfigService } from '@nestjs/config';
-import { MongooseModule } from '@nestjs/mongoose';
+import { Global, Module } from '@nestjs/common';
+import { PrismaService } from './prisma.service';
 
+@Global()
 @Module({
-  imports: [
-    MongooseModule.forRootAsync({
-      imports: [ConfigModule],
-      useFactory: (configService: ConfigService) => {
-        const useProd = configService.get<string>('USE_PROD_DB') === 'true';
-        const uri = useProd
-          ? configService.get<string>('MONGODB_URI_PROD')
-          : configService.get<string>('MONGODB_URI_DEV');
-
-        console.log(
-          `🔌 Connecting to MongoDB: ${useProd ? 'PRODUCTION' : 'DEVELOPMENT'} database`,
-        );
-
-        return { uri };
-      },
-      inject: [ConfigService],
-    }),
-  ],
+  providers: [PrismaService],
+  exports: [PrismaService],
 })
 export class DatabaseModule {}

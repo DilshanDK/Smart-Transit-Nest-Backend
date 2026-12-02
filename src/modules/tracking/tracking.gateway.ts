@@ -10,10 +10,8 @@ import {
 } from '@nestjs/websockets';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
 import { Server, Socket } from 'socket.io';
-import { Driver, DriverDocument } from '../auth/schemas/driver.schema';
+import { PrismaService } from '../../core/database/prisma.service';
 import { TrackingService } from './tracking.service';
 
 interface DriverLocationPayload {
@@ -37,14 +35,15 @@ export class TrackingGateway
     private readonly trackingService: TrackingService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
-    @InjectModel(Driver.name)
-    private readonly driverModel: Model<DriverDocument>,
+    private readonly prisma: PrismaService,
   ) {}
 
   async handleConnection(client: Socket) {
     const token = this.extractToken(client);
     if (!token) {
-      client.disconnect();
+      // Allow read-only public listeners on /tracking (e.g. /routes/[routeId]);
+      // driver_location updates still enforce client.data.role === 'driver'.
+      client.data.role = 'public';
       return;
     }
 
@@ -59,13 +58,15 @@ export class TrackingGateway
       client.data.role = payload.role;
 
       if (payload.role === 'driver') {
-        const driver = await this.driverModel.findById(payload.sub);
+        const driver = await this.prisma.driver.findUnique({
+          where: { id: payload.sub },
+        });
         if (!driver || !driver.isOnShift) {
           client.disconnect();
           return;
         }
         client.data.busNumber = driver.currentBusRegistration ?? null;
-        client.data.routeId = (driver as any).assignedRouteId ?? '593';
+        client.data.routeId = driver.assignedRouteId ?? '593';
       }
     } catch {
       client.disconnect();
@@ -110,8 +111,10 @@ export class TrackingGateway
 
     let routeId = body.routeId?.trim() || client.data?.routeId;
     if (!routeId || routeId.includes('-') || routeId.length > 5) {
-      const driver = await this.driverModel.findById(client.data.userId);
-      routeId = (driver as any)?.assignedRouteId || '593';
+      const driver = await this.prisma.driver.findUnique({
+        where: { id: client.data.userId as string },
+      });
+      routeId = driver?.assignedRouteId || '593';
     }
 
     if (!routeId) {
@@ -119,6 +122,15 @@ export class TrackingGateway
     }
 
     const busNumber = body.busNumber?.trim() || client.data?.busNumber || null;
+    const speed = Number(body.speed ?? 0);
+
+    const stopEval = await this.trackingService.evaluateStopsAndEta(
+      client.data.userId as string,
+      routeId,
+      latitude,
+      longitude,
+      speed,
+    );
 
     const payload = {
       driverId: client.data.userId as string,
@@ -126,10 +138,11 @@ export class TrackingGateway
       busNumber,
       latitude,
       longitude,
-      speed: Number(body.speed ?? 0),
+      speed,
       heading: Number(body.heading ?? 0),
       status: body.status ?? 'ACTIVE',
-      etaToNextStop: body.etaToNextStop ?? null,
+      etaToNextStop: body.etaToNextStop ?? stopEval.etaToNextStop,
+      nextStopName: stopEval.nextStopName,
       updatedAt: new Date().toISOString(),
     };
 
@@ -139,12 +152,32 @@ export class TrackingGateway
     );
     this.server.to(`route_${routeId}`).emit('bus_moved', payload);
 
+    if (stopEval.stationEvent) {
+      this.server.to(`route_${routeId}`).emit('bus_at_station', {
+        driverId: payload.driverId,
+        routeId,
+        busNumber,
+        stopName: stopEval.stationEvent.stopName,
+        distanceMeters: stopEval.stationEvent.distanceMeters,
+        updatedAt: payload.updatedAt,
+      });
+    }
+
     return { ok: true };
   }
 
   @SubscribeMessage('request_eta')
-  handleRequestEta() {
-    return { etaMinutes: null, message: 'ETA calculation not available yet' };
+  async handleRequestEta(
+    @MessageBody()
+    body: {
+      routeId?: string;
+      driverId?: string;
+      lat?: number;
+      lng?: number;
+      stopName?: string;
+    },
+  ) {
+    return this.trackingService.estimateEtaForQuery(body || {});
   }
 
   private extractToken(client: Socket): string | null {

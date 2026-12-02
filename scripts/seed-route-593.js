@@ -1,13 +1,10 @@
-const mongoose = require('mongoose');
+const { PrismaClient } = require('@prisma/client');
 const dotenv = require('dotenv');
 const path = require('path');
 
 dotenv.config({ path: path.join(__dirname, '../.env') });
 
-const MONGODB_URI =
-  process.env.USE_PROD_DB === 'true'
-    ? process.env.MONGODB_URI_PROD
-    : process.env.MONGODB_URI_DEV;
+const prisma = new PrismaClient();
 
 // Exact A9 Highway coordinates from Kandy Goods Shed to Matale Bus Stand
 // Tracing real vehicle driving road with accurate curves
@@ -119,71 +116,51 @@ const ROUTE_593_STOPS = [
   },
 ];
 
-const routeSchema = new mongoose.Schema(
-  {
-    routeId: { type: String, required: true, unique: true, uppercase: true },
-    routeName: { type: String, required: true },
-    startTerminal: { type: String, required: true },
-    endTerminal: { type: String, required: true },
-    baseFare: { type: Number, required: true },
-    ratePerKm: { type: Number, required: true },
-    stops: [
-      {
-        _id: false,
-        name: { type: String, required: true },
-        distanceFromStart: { type: Number, required: true },
-        location: {
-          type: { type: String, default: 'Point' },
-          coordinates: { type: [Number], required: true },
-        },
-      },
-    ],
-    path: {
-      type: { type: String, default: 'LineString' },
-      coordinates: { type: [[Number]], default: [] },
-    },
-  },
-  { timestamps: true, collection: 'routes' },
-);
-
-const RouteModel = mongoose.model('Route', routeSchema);
-
 async function seed() {
   try {
-    console.log('🔌 Connecting to MongoDB...');
-    await mongoose.connect(MONGODB_URI);
-    console.log('✅ Connected to MongoDB.');
+    console.log('🔌 Connecting to PostgreSQL...');
+    await prisma.$connect();
+    console.log('✅ Connected to PostgreSQL.');
 
     console.log('🧹 Clearing old demo routes to ensure only Route 593 is active...');
-    await RouteModel.deleteMany({});
+    await prisma.route.deleteMany({});
 
     console.log('🚀 Inserting Route 593: Kandy - Matale...');
-    const route593 = await RouteModel.create({
-      routeId: '593',
-      routeName: 'Kandy - Matale',
-      startTerminal: 'Kandy',
-      endTerminal: 'Matale',
-      baseFare: 50.0,
-      ratePerKm: 12.0,
-      stops: ROUTE_593_STOPS,
-      path: {
-        type: 'LineString',
-        coordinates: ROUTE_593_PATH,
+    const route593 = await prisma.route.create({
+      data: {
+        routeId: '593',
+        routeName: 'Kandy - Matale',
+        startTerminal: 'Kandy',
+        endTerminal: 'Matale',
+        baseFare: 50.0,
+        ratePerKm: 12.0,
+        pathCoordinates: ROUTE_593_PATH,
+        stops: {
+          create: ROUTE_593_STOPS.map((s, idx) => ({
+            name: s.name,
+            distanceFromStart: s.distanceFromStart,
+            longitude: s.location.coordinates[0],
+            latitude: s.location.coordinates[1],
+            sortOrder: idx,
+          })),
+        },
       },
+      include: { stops: { orderBy: { sortOrder: 'asc' } } },
     });
 
-    console.log(`✅ Route 593 created successfully! [ID: ${route593._id}]`);
+    console.log(`✅ Route 593 created successfully! [ID: ${route593.id}]`);
     console.log(`   📍 Total Stops: ${route593.stops.length}`);
     route593.stops.forEach((s, idx) => {
-      console.log(`      ${idx + 1}. ${s.name} (${s.distanceFromStart} km) -> [${s.location.coordinates.join(', ')}]`);
+      console.log(`      ${idx + 1}. ${s.name} (${s.distanceFromStart} km) -> [${s.longitude}, ${s.latitude}]`);
     });
-    console.log(`   🛣️ Path Coordinates: ${route593.path.coordinates.length} driving points along A9 highway.`);
+    console.log(`   🛣️ Path Coordinates: ${ROUTE_593_PATH.length} driving points along A9 highway.`);
 
-    await mongoose.disconnect();
+    await prisma.$disconnect();
     console.log('👋 Disconnected from database.');
     process.exit(0);
   } catch (err) {
     console.error('❌ Seeding failed:', err);
+    await prisma.$disconnect();
     process.exit(1);
   }
 }

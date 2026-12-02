@@ -355,7 +355,7 @@ export class AppService {
         </tr>
         <tr>
           <td class="meta-label">Database Connection</td>
-          <td class="meta-value" style="color: #2dd4bf;">MongoDB Atlas (Connected)</td>
+          <td class="meta-value" style="color: #2dd4bf;">PostgreSQL 16 (Prisma Connected)</td>
         </tr>
         <tr>
           <td class="meta-label">Real-time Telemetry Cache</td>

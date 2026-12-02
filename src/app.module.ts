@@ -13,6 +13,7 @@ import { JourneyModule } from './modules/journey/journey.module';
 import { TrackingModule } from './modules/tracking/tracking.module';
 import { CompanyModule } from './modules/company/company.module';
 import { RouteModule } from './modules/route/route.module';
+import { AdminModule } from './modules/admin/admin.module';
 import { LoggerMiddleware } from './core/middleware/logger.middleware';
 
 @Module({
@@ -43,6 +44,7 @@ import { LoggerMiddleware } from './core/middleware/logger.middleware';
     TrackingModule,
     CompanyModule,
     RouteModule,
+    AdminModule,
   ],
   controllers: [AppController],
   providers: [

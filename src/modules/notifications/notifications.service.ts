@@ -1,13 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
-import { readFileSync } from 'fs';
 import * as admin from 'firebase-admin';
-
-import { Passenger, PassengerDocument } from '../auth/schemas/passenger.schema';
-import { Driver, DriverDocument } from '../auth/schemas/driver.schema';
-
+import { PrismaService } from '../../core/database/prisma.service';
 import { getFirebaseAdminApp } from '../../core/utils/firebase-admin';
 
 export interface NotificationPayload {
@@ -29,19 +23,17 @@ export class NotificationsService {
 
   constructor(
     private readonly configService: ConfigService,
-    @InjectModel(Passenger.name)
-    private readonly passengerModel: Model<PassengerDocument>,
-    @InjectModel(Driver.name)
-    private readonly driverModel: Model<DriverDocument>,
+    private readonly prisma: PrismaService,
   ) {}
 
   async notifyPassenger(
     passengerId: string,
     payload: NotificationPayload,
   ): Promise<NotificationResult> {
-    const passenger = await this.passengerModel
-      .findById(passengerId)
-      .select('fcmToken');
+    const passenger = await this.prisma.passenger.findUnique({
+      where: { id: passengerId },
+      select: { fcmToken: true },
+    });
     if (!passenger?.fcmToken) {
       this.logger.warn(`Passenger ${passengerId} has no FCM token`);
       return { delivered: false, reason: 'missing_token' };
@@ -54,7 +46,10 @@ export class NotificationsService {
     driverId: string,
     payload: NotificationPayload,
   ): Promise<NotificationResult> {
-    const driver = await this.driverModel.findById(driverId).select('fcmToken');
+    const driver = await this.prisma.driver.findUnique({
+      where: { id: driverId },
+      select: { fcmToken: true },
+    });
     if (!driver?.fcmToken) {
       this.logger.warn(`Driver ${driverId} has no FCM token`);
       return { delivered: false, reason: 'missing_token' };

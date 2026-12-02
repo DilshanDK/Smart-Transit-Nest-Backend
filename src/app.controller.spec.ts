@@ -15,8 +15,10 @@ describe('AppController', () => {
   });
 
   describe('root', () => {
-    it('should return "Hello World!"', () => {
-      expect(appController.getHello()).toBe('Hello World!');
+    it('should return Smart Transit API Gateway HTML status page', () => {
+      const html = appController.getHello();
+      expect(html).toContain('Smart Transit API Gateway Status');
+      expect(html).toContain('PostgreSQL 16');
     });
   });
 });

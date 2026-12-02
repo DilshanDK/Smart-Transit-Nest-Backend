@@ -4,19 +4,18 @@ import {
   UnauthorizedException,
   ForbiddenException,
   NotFoundException,
+  BadRequestException,
+  InternalServerErrorException,
   OnModuleInit,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { createHash } from 'node:crypto';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import { OAuth2Client } from 'google-auth-library';
+import { PrismaService } from '../../core/database/prisma.service';
 import { getFirebaseAdminApp } from '../../core/utils/firebase-admin';
-
-import { Passenger, PassengerDocument } from './schemas/passenger.schema';
-import { Driver, DriverDocument } from './schemas/driver.schema';
-import { BusCompany, BusCompanyDocument } from './schemas/bus-company.schema';
+import { generateShortId } from '../../core/utils/id-generator';
 import {
   RegisterPassengerDto,
   LoginPassengerDto,
@@ -27,16 +26,15 @@ import {
 } from './dto';
 import { JwtPayload } from './strategies/jwt.strategy';
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 @Injectable()
 export class AuthService implements OnModuleInit {
   constructor(
-    @InjectModel(Passenger.name)
-    private passengerModel: Model<PassengerDocument>,
-    @InjectModel(Driver.name) private driverModel: Model<DriverDocument>,
-    @InjectModel(BusCompany.name)
-    private busCompanyModel: Model<BusCompanyDocument>,
-    private jwtService: JwtService,
-    private configService: ConfigService,
+    private readonly prisma: PrismaService,
+    private readonly jwtService: JwtService,
+    private readonly configService: ConfigService,
   ) {}
 
   async onModuleInit() {
@@ -48,134 +46,151 @@ export class AuthService implements OnModuleInit {
   private async seedDemoAccounts() {
     const passwordHash = await bcrypt.hash('password123', 12);
 
-    // 1. Seed/Reset Passenger
     const passengerEmail = 'passenger@test.com';
-    await this.passengerModel.deleteOne({ email: passengerEmail });
-    await this.passengerModel.create({
-      _id: new Types.ObjectId('6480f8a1e12a459012345677'),
-      email: passengerEmail,
-      fullName: 'Test Passenger',
-      passwordHash,
-      walletBalance: 1000.0,
+    const existingPassenger = await this.prisma.passenger.findUnique({
+      where: { email: passengerEmail },
     });
-    console.log('Seeded/Reset demo passenger: passenger@test.com / password123 (ID: 6480f8a1e12a459012345677)');
+    if (!existingPassenger) {
+      await this.prisma.passenger.create({
+        data: {
+          passengerId: `PA-${generateShortId(6)}`,
+          email: passengerEmail,
+          fullName: 'Test Passenger',
+          passwordHash,
+          walletBalance: 1000.0,
+        },
+      });
+    }
 
-    // 2. Seed/Reset Company
     const companyEmail = 'company@test.com';
-    await this.busCompanyModel.deleteOne({ email: companyEmail });
-    const company = await this.busCompanyModel.create({
-      _id: new Types.ObjectId('6480f8a1e12a459012345678'),
-      companyName: 'Express Transit Ltd',
-      email: companyEmail,
-      passwordHash,
-      isOnboarded: true,
+    let company = await this.prisma.busCompany.findUnique({
+      where: { email: companyEmail },
     });
-    console.log('Seeded/Reset demo company: company@test.com / password123 (ID: 6480f8a1e12a459012345678)');
+    if (!company) {
+      company = await this.prisma.busCompany.create({
+        data: {
+          companyId: `CO-${generateShortId(6)}`,
+          companyName: 'Express Transit Ltd',
+          email: companyEmail,
+          passwordHash,
+          isOnboarded: true,
+        },
+      });
+    }
 
-    // 3. Seed/Reset Driver under Company
     const driverEmail = 'driver@test.com';
-    await this.driverModel.deleteOne({ email: driverEmail });
-    await this.driverModel.create({
-      _id: new Types.ObjectId('6480f8a1e12a459012345679'),
-      fullName: 'David Driver',
-      email: driverEmail,
-      passwordHash,
-      companyId: company._id,
-      licenseNumber: 'DL-998822A',
-      isOnShift: false,
-      currentBusRegistration: 'WP-GA-9021',
+    const existingDriver = await this.prisma.driver.findUnique({
+      where: { email: driverEmail },
     });
-    console.log('Seeded/Reset demo driver: driver@test.com / password123 (ID: 6480f8a1e12a459012345679)');
+    if (!existingDriver) {
+      await this.prisma.driver.create({
+        data: {
+          driverId: `DR-${generateShortId(6)}`,
+          fullName: 'David Driver',
+          email: driverEmail,
+          passwordHash,
+          companyId: company.id,
+          licenseNumber: 'DL-998822A',
+          isOnShift: false,
+          currentBusRegistration: 'WP-GA-9021',
+          assignedRouteId: '593',
+        },
+      });
+    }
+
+    const adminEmail = 'admin@test.com';
+    const existingAdmin = await this.prisma.admin.findUnique({
+      where: { email: adminEmail },
+    });
+    if (!existingAdmin) {
+      await this.prisma.admin.create({
+        data: {
+          adminId: 'AD-TEST01',
+          fullName: 'Platform Super Admin',
+          email: adminEmail,
+          passwordHash,
+        },
+      });
+    }
+  }
+
+  async loginAdmin(dto: LoginPassengerDto) {
+    const email = dto.email.toLowerCase();
+    const admin = await this.prisma.admin.findUnique({ where: { email } });
+    if (!admin || !(await bcrypt.compare(dto.password, admin.passwordHash))) {
+      throw new UnauthorizedException('Invalid admin credentials');
+    }
+    const tokens = await this.generateTokens(admin.id, 'admin');
+    await this.updateRefreshTokenHash(admin.id, tokens.refreshToken, 'admin');
+    return this.formatLoginResponse(admin, tokens, 'admin');
   }
 
   async login(dto: LoginPassengerDto) {
     const email = dto.email.toLowerCase();
 
-    // 1. Try Bus Company first
-    const company = await this.busCompanyModel.findOne({ email });
-    if (company) {
-      const isPasswordValid = await bcrypt.compare(dto.password, company.passwordHash);
-      if (isPasswordValid) {
-        const tokens = await this.generateTokens(company._id.toString(), 'company');
-        await this.updateRefreshTokenHash(company._id.toString(), tokens.refreshToken, 'company');
-        return {
-          role: 'company',
-          accessToken: tokens.accessToken,
-          refreshToken: tokens.refreshToken,
-          user: {
-            id: company._id,
-            companyId: company.companyId,
-            email: company.email,
-            companyName: company.companyName,
-            isOnboarded: company.isOnboarded,
-          },
-        };
-      }
+    const admin = await this.prisma.admin.findUnique({ where: { email } });
+    if (admin && (await bcrypt.compare(dto.password, admin.passwordHash))) {
+      const tokens = await this.generateTokens(admin.id, 'admin');
+      await this.updateRefreshTokenHash(admin.id, tokens.refreshToken, 'admin');
+      return this.formatLoginResponse(admin, tokens, 'admin');
     }
 
-    // 2. Try Passenger next
-    const passenger = await this.passengerModel.findOne({ email });
-    if (passenger) {
-      const isPasswordValid = await bcrypt.compare(dto.password, passenger.passwordHash);
-      if (isPasswordValid) {
-        const tokens = await this.generateTokens(passenger._id.toString(), 'passenger');
-        await this.updateRefreshTokenHash(passenger._id.toString(), tokens.refreshToken, 'passenger');
-        return {
-          role: 'passenger',
-          accessToken: tokens.accessToken,
-          refreshToken: tokens.refreshToken,
-          user: {
-            id: passenger._id,
-            passengerId: passenger.passengerId,
-            email: passenger.email,
-            fullName: passenger.fullName,
-            walletBalance: parseFloat(passenger.walletBalance?.toString() || '0'),
-          },
-        };
-      }
+    const company = await this.prisma.busCompany.findUnique({
+      where: { email },
+    });
+    if (company && (await bcrypt.compare(dto.password, company.passwordHash))) {
+      const tokens = await this.generateTokens(company.id, 'company');
+      await this.updateRefreshTokenHash(
+        company.id,
+        tokens.refreshToken,
+        'company',
+      );
+      return this.formatLoginResponse(company, tokens, 'company');
     }
 
-    // 3. Try Driver next
-    const driver = await this.driverModel.findOne({ email });
-    if (driver) {
-      const isPasswordValid = await bcrypt.compare(dto.password, driver.passwordHash);
-      if (isPasswordValid) {
-        const tokens = await this.generateTokens(driver._id.toString(), 'driver');
-        await this.updateRefreshTokenHash(driver._id.toString(), tokens.refreshToken, 'driver');
-        return {
-          role: 'driver',
-          accessToken: tokens.accessToken,
-          refreshToken: tokens.refreshToken,
-          user: {
-            id: driver._id,
-            driverId: driver.driverId,
-            email: driver.email,
-            fullName: driver.fullName,
-            isOnShift: driver.isOnShift,
-            currentBusRegistration: driver.currentBusRegistration,
-          },
-        };
-      }
+    const passenger = await this.prisma.passenger.findUnique({
+      where: { email },
+    });
+    if (
+      passenger &&
+      (await bcrypt.compare(dto.password, passenger.passwordHash))
+    ) {
+      const tokens = await this.generateTokens(passenger.id, 'passenger');
+      await this.updateRefreshTokenHash(
+        passenger.id,
+        tokens.refreshToken,
+        'passenger',
+      );
+      return this.formatLoginResponse(passenger, tokens, 'passenger');
+    }
+
+    const driver = await this.prisma.driver.findUnique({ where: { email } });
+    if (driver && (await bcrypt.compare(dto.password, driver.passwordHash))) {
+      const tokens = await this.generateTokens(driver.id, 'driver');
+      await this.updateRefreshTokenHash(
+        driver.id,
+        tokens.refreshToken,
+        'driver',
+      );
+      return this.formatLoginResponse(driver, tokens, 'driver');
     }
 
     throw new UnauthorizedException('Invalid email or password');
   }
 
-  // ──────────────────────────────────────────────
-  // GOOGLE AUTH
-  // ──────────────────────────────────────────────
-
-  private async verifyAnyGoogleIdToken(idToken: string): Promise<{ email: string; name?: string; uid: string }> {
-    // 1. Try Firebase Admin SDK verification (for Next.js Web Firebase Popup tokens)
+  private async verifyAnyGoogleIdToken(
+    idToken: string,
+  ): Promise<{ email: string; name?: string; uid: string }> {
     try {
       const app = getFirebaseAdminApp(this.configService);
       const decoded = await app.auth().verifyIdToken(idToken);
       if (decoded.email) {
         return { email: decoded.email, name: decoded.name, uid: decoded.uid };
       }
-    } catch (_) {}
+    } catch {
+      // Fallback to google-auth-library
+    }
 
-    // 2. Fallback to google-auth-library (for Flutter Native Google Sign-In tokens)
     try {
       const oauthClient = new OAuth2Client();
       const ticket = await oauthClient.verifyIdToken({ idToken });
@@ -183,58 +198,96 @@ export class AuthService implements OnModuleInit {
       if (payload && payload.email) {
         return {
           email: payload.email,
-          name: payload.name || payload.given_name || payload.email.split('@')[0],
+          name:
+            payload.name || payload.given_name || payload.email.split('@')[0],
           uid: payload.sub,
         };
       }
-    } catch (_) {}
+    } catch {
+      // Invalid token
+    }
 
     throw new UnauthorizedException('Invalid Google token');
   }
 
   async googleLogin(idToken: string, role: 'passenger' | 'driver' | 'company') {
     const { email, name, uid } = await this.verifyAnyGoogleIdToken(idToken);
+    const normalizedEmail = email.toLowerCase();
 
-    const model = this.getModelByRole(role);
-    const existingUser = await model.findOne({ email: email.toLowerCase() });
+    if (role === 'passenger') {
+      let passenger = await this.prisma.passenger.findUnique({
+        where: { email: normalizedEmail },
+      });
+      if (passenger) {
+        passenger = await this.prisma.passenger.update({
+          where: { id: passenger.id },
+          data: { googleId: uid },
+        });
+      } else {
+        const passwordHash = await bcrypt.hash(
+          Math.random().toString(36).slice(-10),
+          12,
+        );
+        passenger = await this.prisma.passenger.create({
+          data: {
+            passengerId: `PA-${generateShortId(6)}`,
+            email: normalizedEmail,
+            passwordHash,
+            googleId: uid,
+            fullName: name || 'Google Passenger',
+          },
+        });
+      }
+      const tokens = await this.generateTokens(passenger.id, 'passenger');
+      await this.updateRefreshTokenHash(
+        passenger.id,
+        tokens.refreshToken,
+        'passenger',
+      );
+      return this.formatLoginResponse(passenger, tokens, 'passenger');
+    }
 
-    if (existingUser) {
-      // Link account
-      existingUser.googleId = uid;
-      await existingUser.save();
-
-      const tokens = await this.generateTokens(existingUser._id.toString(), role);
-      await this.updateRefreshTokenHash(existingUser._id.toString(), tokens.refreshToken, role);
-      return this.formatLoginResponse(existingUser, tokens, role);
-    } else {
-      // Security Enforcement: Block un-registered emails from logging in as Driver or Company
-      if (role === 'driver') {
+    if (role === 'driver') {
+      const existingDriver = await this.prisma.driver.findUnique({
+        where: { email: normalizedEmail },
+      });
+      if (!existingDriver) {
         throw new UnauthorizedException(
           'No registered driver account found for this email. Please contact your bus company administrator.',
         );
       }
-      if (role === 'company') {
-        throw new UnauthorizedException(
-          'No registered company account found for this email. Please register your company first.',
-        );
-      }
-
-      // Create account (Only Passengers are permitted self-registration via Google)
-      // Generate a random password since they login with Google
-      const passwordHash = await bcrypt.hash(Math.random().toString(36).slice(-10), 12);
-      const newUserObj: any = {
-        email: email.toLowerCase(),
-        passwordHash,
-        googleId: uid,
-        fullName: name || 'Google Passenger',
-      };
-
-      const newUser = await model.create(newUserObj);
-
-      const tokens = await this.generateTokens(newUser._id.toString(), role);
-      await this.updateRefreshTokenHash(newUser._id.toString(), tokens.refreshToken, role);
-      return this.formatLoginResponse(newUser, tokens, role);
+      const driver = await this.prisma.driver.update({
+        where: { id: existingDriver.id },
+        data: { googleId: uid },
+      });
+      const tokens = await this.generateTokens(driver.id, 'driver');
+      await this.updateRefreshTokenHash(
+        driver.id,
+        tokens.refreshToken,
+        'driver',
+      );
+      return this.formatLoginResponse(driver, tokens, 'driver');
     }
+
+    const existingCompany = await this.prisma.busCompany.findUnique({
+      where: { email: normalizedEmail },
+    });
+    if (!existingCompany) {
+      throw new UnauthorizedException(
+        'No registered company account found for this email. Please register your company first.',
+      );
+    }
+    const company = await this.prisma.busCompany.update({
+      where: { id: existingCompany.id },
+      data: { googleId: uid },
+    });
+    const tokens = await this.generateTokens(company.id, 'company');
+    await this.updateRefreshTokenHash(
+      company.id,
+      tokens.refreshToken,
+      'company',
+    );
+    return this.formatLoginResponse(company, tokens, 'company');
   }
 
   async googleLoginUnified(idToken: string) {
@@ -245,62 +298,94 @@ export class AuthService implements OnModuleInit {
 
     const searchEmail = email.toLowerCase();
 
-    // 1. Check Company
-    const companyModel = this.getModelByRole('company');
-    const existingCompany = await companyModel.findOne({ email: searchEmail });
+    const existingCompany = await this.prisma.busCompany.findUnique({
+      where: { email: searchEmail },
+    });
     if (existingCompany) {
-      existingCompany.googleId = uid;
-      await existingCompany.save();
-      const tokens = await this.generateTokens(existingCompany._id.toString(), 'company');
-      await this.updateRefreshTokenHash(existingCompany._id.toString(), tokens.refreshToken, 'company');
-      return this.formatLoginResponse(existingCompany, tokens, 'company');
+      const company = await this.prisma.busCompany.update({
+        where: { id: existingCompany.id },
+        data: { googleId: uid },
+      });
+      const tokens = await this.generateTokens(company.id, 'company');
+      await this.updateRefreshTokenHash(
+        company.id,
+        tokens.refreshToken,
+        'company',
+      );
+      return this.formatLoginResponse(company, tokens, 'company');
     }
 
-    // 2. Check Passenger
-    const passengerModel = this.getModelByRole('passenger');
-    const existingPassenger = await passengerModel.findOne({ email: searchEmail });
+    const existingPassenger = await this.prisma.passenger.findUnique({
+      where: { email: searchEmail },
+    });
     if (existingPassenger) {
-      existingPassenger.googleId = uid;
-      await existingPassenger.save();
-      const tokens = await this.generateTokens(existingPassenger._id.toString(), 'passenger');
-      await this.updateRefreshTokenHash(existingPassenger._id.toString(), tokens.refreshToken, 'passenger');
-      return this.formatLoginResponse(existingPassenger, tokens, 'passenger');
+      const passenger = await this.prisma.passenger.update({
+        where: { id: existingPassenger.id },
+        data: { googleId: uid },
+      });
+      const tokens = await this.generateTokens(passenger.id, 'passenger');
+      await this.updateRefreshTokenHash(
+        passenger.id,
+        tokens.refreshToken,
+        'passenger',
+      );
+      return this.formatLoginResponse(passenger, tokens, 'passenger');
     }
 
-    // 3. Check Driver
-    const driverModel = this.getModelByRole('driver');
-    const existingDriver = await driverModel.findOne({ email: searchEmail });
+    const existingDriver = await this.prisma.driver.findUnique({
+      where: { email: searchEmail },
+    });
     if (existingDriver) {
-      existingDriver.googleId = uid;
-      await existingDriver.save();
-      const tokens = await this.generateTokens(existingDriver._id.toString(), 'driver');
-      await this.updateRefreshTokenHash(existingDriver._id.toString(), tokens.refreshToken, 'driver');
-      return this.formatLoginResponse(existingDriver, tokens, 'driver');
+      const driver = await this.prisma.driver.update({
+        where: { id: existingDriver.id },
+        data: { googleId: uid },
+      });
+      const tokens = await this.generateTokens(driver.id, 'driver');
+      await this.updateRefreshTokenHash(
+        driver.id,
+        tokens.refreshToken,
+        'driver',
+      );
+      return this.formatLoginResponse(driver, tokens, 'driver');
     }
 
-    // If not found in any collection, prevent login
-    throw new UnauthorizedException('Account not found. Please register first.');
+    throw new UnauthorizedException(
+      'Account not found. Please register first.',
+    );
   }
 
-  private formatLoginResponse(user: any, tokens: any, role: string) {
-    let userResponse: any = {
-      id: user._id,
+  private formatLoginResponse(
+    user: any,
+    tokens: { accessToken: string; refreshToken: string },
+    role: string,
+  ) {
+    const userResponse: Record<string, any> = {
+      id: user.id,
+      _id: user.id,
       email: user.email,
     };
 
     if (role === 'passenger') {
       userResponse.passengerId = user.passengerId;
       userResponse.fullName = user.fullName;
-      userResponse.walletBalance = parseFloat(user.walletBalance?.toString() || '0');
+      userResponse.walletBalance = Number(user.walletBalance ?? 0);
+      userResponse.nfcUid = user.nfcUid ?? null;
     } else if (role === 'driver') {
       userResponse.driverId = user.driverId;
       userResponse.fullName = user.fullName;
       userResponse.isOnShift = user.isOnShift;
       userResponse.currentBusRegistration = user.currentBusRegistration;
+      userResponse.assignedRouteId = user.assignedRouteId;
     } else if (role === 'company') {
       userResponse.companyId = user.companyId;
       userResponse.companyName = user.companyName;
       userResponse.isOnboarded = user.isOnboarded;
+      userResponse.pendingLedgerBalance = Number(
+        user.pendingLedgerBalance ?? 0,
+      );
+    } else if (role === 'admin') {
+      userResponse.adminId = user.adminId;
+      userResponse.fullName = user.fullName;
     }
 
     return {
@@ -311,38 +396,28 @@ export class AuthService implements OnModuleInit {
     };
   }
 
-  // ──────────────────────────────────────────────
-  // PASSENGER AUTH
-  // ──────────────────────────────────────────────
-
   async registerPassenger(dto: RegisterPassengerDto) {
-    // Check if passenger already exists
-    const existing = await this.passengerModel.findOne({
-      email: dto.email.toLowerCase(),
+    const email = dto.email.toLowerCase();
+    const existing = await this.prisma.passenger.findUnique({
+      where: { email },
     });
     if (existing) {
       throw new ConflictException('A passenger with this email already exists');
     }
 
-    // Hash password with bcrypt (cost factor 12)
     const passwordHash = await bcrypt.hash(dto.password, 12);
-
-    // Create the passenger document
-    const passenger = await this.passengerModel.create({
-      email: dto.email.toLowerCase(),
-      fullName: dto.fullName,
-      passwordHash,
+    const passenger = await this.prisma.passenger.create({
+      data: {
+        passengerId: `PA-${generateShortId(6)}`,
+        email,
+        fullName: dto.fullName,
+        passwordHash,
+      },
     });
 
-    // Generate tokens
-    const tokens = await this.generateTokens(
-      passenger._id.toString(),
-      'passenger',
-    );
-
-    // Store refresh token hash in DB
+    const tokens = await this.generateTokens(passenger.id, 'passenger');
     await this.updateRefreshTokenHash(
-      passenger._id.toString(),
+      passenger.id,
       tokens.refreshToken,
       'passenger',
     );
@@ -352,7 +427,8 @@ export class AuthService implements OnModuleInit {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       user: {
-        id: passenger._id,
+        id: passenger.id,
+        _id: passenger.id,
         passengerId: passenger.passengerId,
         email: passenger.email,
         fullName: passenger.fullName,
@@ -362,8 +438,8 @@ export class AuthService implements OnModuleInit {
   }
 
   async loginPassenger(dto: LoginPassengerDto) {
-    const passenger = await this.passengerModel.findOne({
-      email: dto.email.toLowerCase(),
+    const passenger = await this.prisma.passenger.findUnique({
+      where: { email: dto.email.toLowerCase() },
     });
     if (!passenger) {
       throw new UnauthorizedException('Invalid email or password');
@@ -377,12 +453,9 @@ export class AuthService implements OnModuleInit {
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    const tokens = await this.generateTokens(
-      passenger._id.toString(),
-      'passenger',
-    );
+    const tokens = await this.generateTokens(passenger.id, 'passenger');
     await this.updateRefreshTokenHash(
-      passenger._id.toString(),
+      passenger.id,
       tokens.refreshToken,
       'passenger',
     );
@@ -391,18 +464,20 @@ export class AuthService implements OnModuleInit {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       user: {
-        id: passenger._id,
+        id: passenger.id,
+        _id: passenger.id,
         passengerId: passenger.passengerId,
         email: passenger.email,
         fullName: passenger.fullName,
-        walletBalance: parseFloat(passenger.walletBalance?.toString() || '0'),
+        walletBalance: Number(passenger.walletBalance ?? 0),
       },
     };
   }
 
   async registerCompany(dto: RegisterCompanyDto) {
-    const existing = await this.busCompanyModel.findOne({
-      email: dto.email.toLowerCase(),
+    const email = dto.email.toLowerCase();
+    const existing = await this.prisma.busCompany.findUnique({
+      where: { email },
     });
     if (existing) {
       throw new ConflictException(
@@ -411,15 +486,18 @@ export class AuthService implements OnModuleInit {
     }
 
     const passwordHash = await bcrypt.hash(dto.password, 12);
-    const company = await this.busCompanyModel.create({
-      companyName: dto.companyName,
-      email: dto.email.toLowerCase(),
-      passwordHash,
+    const company = await this.prisma.busCompany.create({
+      data: {
+        companyId: `CO-${generateShortId(6)}`,
+        companyName: dto.companyName,
+        email,
+        passwordHash,
+      },
     });
 
-    const tokens = await this.generateTokens(company._id.toString(), 'company');
+    const tokens = await this.generateTokens(company.id, 'company');
     await this.updateRefreshTokenHash(
-      company._id.toString(),
+      company.id,
       tokens.refreshToken,
       'company',
     );
@@ -429,7 +507,8 @@ export class AuthService implements OnModuleInit {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       user: {
-        id: company._id,
+        id: company.id,
+        _id: company.id,
         companyId: company.companyId,
         email: company.email,
         companyName: company.companyName,
@@ -439,8 +518,8 @@ export class AuthService implements OnModuleInit {
   }
 
   async loginCompany(dto: LoginCompanyDto) {
-    const company = await this.busCompanyModel.findOne({
-      email: dto.email.toLowerCase(),
+    const company = await this.prisma.busCompany.findUnique({
+      where: { email: dto.email.toLowerCase() },
     });
     if (!company) {
       throw new UnauthorizedException('Invalid email or password');
@@ -454,9 +533,9 @@ export class AuthService implements OnModuleInit {
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    const tokens = await this.generateTokens(company._id.toString(), 'company');
+    const tokens = await this.generateTokens(company.id, 'company');
     await this.updateRefreshTokenHash(
-      company._id.toString(),
+      company.id,
       tokens.refreshToken,
       'company',
     );
@@ -465,7 +544,8 @@ export class AuthService implements OnModuleInit {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       user: {
-        id: company._id,
+        id: company.id,
+        _id: company.id,
         companyId: company.companyId,
         email: company.email,
         companyName: company.companyName,
@@ -474,76 +554,72 @@ export class AuthService implements OnModuleInit {
     };
   }
 
-  // ──────────────────────────────────────────────
-  // DRIVER AUTH
-  // ──────────────────────────────────────────────
-
   async verifyDriver(dto: LoginDriverDto) {
     const input = (dto.loginInput || dto.driverId || '').trim();
     if (!input) {
       throw new UnauthorizedException('Driver ID or Email is required');
     }
 
-    let driver: DriverDocument | null = null;
+    let driver = UUID_REGEX.test(input)
+      ? await this.prisma.driver.findUnique({ where: { id: input } })
+      : null;
 
-    if (Types.ObjectId.isValid(input)) {
-      driver = await this.driverModel.findById(input);
-    }
     if (!driver) {
-      driver = await this.driverModel.findOne({
-        $or: [
-          { driverId: input },
-          { email: input.toLowerCase() },
-          { licenseNumber: input },
-        ],
+      driver = await this.prisma.driver.findFirst({
+        where: {
+          OR: [
+            { driverId: input.toUpperCase() },
+            { email: input.toLowerCase() },
+            { licenseNumber: input },
+          ],
+        },
       });
     }
 
     if (!driver) {
-      throw new NotFoundException('Driver not found. Please verify your Driver ID or Email.');
+      throw new NotFoundException(
+        'Driver not found. Please verify your Driver ID or Email.',
+      );
     }
 
-    // Password Validation
     if (dto.password) {
-      const isPasswordValid = await bcrypt.compare(dto.password, driver.passwordHash);
+      const isPasswordValid = await bcrypt.compare(
+        dto.password,
+        driver.passwordHash,
+      );
       if (!isPasswordValid) {
         throw new UnauthorizedException('Invalid Driver ID/Email or Password');
       }
     }
 
     if (dto.busRegistration) {
-      driver.currentBusRegistration = dto.busRegistration;
-      await driver.save();
+      driver = await this.prisma.driver.update({
+        where: { id: driver.id },
+        data: { currentBusRegistration: dto.busRegistration },
+      });
     }
 
-    const tokens = await this.generateTokens(driver._id.toString(), 'driver');
-    await this.updateRefreshTokenHash(
-      driver._id.toString(),
-      tokens.refreshToken,
-      'driver',
-    );
+    const tokens = await this.generateTokens(driver.id, 'driver');
+    await this.updateRefreshTokenHash(driver.id, tokens.refreshToken, 'driver');
 
     return {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       user: {
-        id: driver._id,
+        id: driver.id,
+        _id: driver.id,
         driverId: driver.driverId,
         email: driver.email,
         fullName: driver.fullName,
         isOnShift: driver.isOnShift,
         currentBusRegistration: driver.currentBusRegistration,
+        assignedRouteId: driver.assignedRouteId,
       },
     };
   }
 
-  // ──────────────────────────────────────────────
-  // TOKEN REFRESH (works for all user types)
-  // ──────────────────────────────────────────────
-
   async refreshTokens(userId: string, role: string, dto: RefreshTokenDto) {
-    const model = this.getModelByRole(role);
-    const user = await model.findById(userId);
+    const user = await this.findUserByIdAndRole(userId, role);
 
     if (!user || !user.refreshTokenHash) {
       throw new ForbiddenException('Access denied');
@@ -566,58 +642,72 @@ export class AuthService implements OnModuleInit {
     return tokens;
   }
 
-  // ──────────────────────────────────────────────
-  // LOGOUT
-  // ──────────────────────────────────────────────
-
   async logout(userId: string, role: string) {
-    const model = this.getModelByRole(role);
-    await model.findByIdAndUpdate(userId, { refreshTokenHash: null });
-
-    // If the user is a driver, also end their shift
-    if (role === 'driver') {
-      await this.driverModel.findByIdAndUpdate(userId, {
-        isOnShift: false,
-        currentBusRegistration: null,
+    if (role === 'passenger') {
+      await this.prisma.passenger.update({
+        where: { id: userId },
+        data: { refreshTokenHash: null },
       });
+    } else if (role === 'company') {
+      await this.prisma.busCompany.update({
+        where: { id: userId },
+        data: { refreshTokenHash: null },
+      });
+    } else if (role === 'driver') {
+      await this.prisma.driver.update({
+        where: { id: userId },
+        data: {
+          refreshTokenHash: null,
+          isOnShift: false,
+          currentBusRegistration: null,
+        },
+      });
+    } else if (role === 'admin') {
+      await this.prisma.admin.update({
+        where: { id: userId },
+        data: { refreshTokenHash: null },
+      });
+    } else {
+      throw new ForbiddenException('Invalid role');
     }
 
     return { message: 'Logged out successfully' };
   }
 
-  // ──────────────────────────────────────────────
-  // GET CURRENT USER PROFILE
-  // ──────────────────────────────────────────────
-
   async getMe(userId: string, role: string) {
-    const model = this.getModelByRole(role);
-    const user = await model
-      .findById(userId)
-      .select('-passwordHash -refreshTokenHash');
-
+    const user = await this.findUserByIdAndRole(userId, role);
     if (!user) {
       throw new NotFoundException('User not found');
     }
 
-    const userObj = user.toObject();
+    const sanitized = this.stripSensitiveFields(user);
 
-    // Parse Decimal128 to standard float numbers for frontend consumption
-    if (role === 'passenger' && userObj.walletBalance) {
-      userObj.walletBalance = parseFloat(userObj.walletBalance.toString());
-    } else if (role === 'company' && userObj.pendingLedgerBalance) {
-      userObj.pendingLedgerBalance = parseFloat(userObj.pendingLedgerBalance.toString());
+    if (role === 'passenger' && sanitized.walletBalance !== undefined) {
+      sanitized.walletBalance = Number(sanitized.walletBalance);
+    } else if (
+      role === 'company' &&
+      sanitized.pendingLedgerBalance !== undefined
+    ) {
+      sanitized.pendingLedgerBalance = Number(sanitized.pendingLedgerBalance);
     }
 
-    return { role, user: userObj };
+    return { role, user: sanitized };
   }
 
   async updateFcmToken(userId: string, role: string, token: string) {
-    if (role !== 'passenger' && role !== 'driver') {
+    if (role === 'passenger') {
+      await this.prisma.passenger.update({
+        where: { id: userId },
+        data: { fcmToken: token },
+      });
+    } else if (role === 'driver') {
+      await this.prisma.driver.update({
+        where: { id: userId },
+        data: { fcmToken: token },
+      });
+    } else {
       throw new ForbiddenException('Invalid role for FCM token update');
     }
-
-    const model = this.getModelByRole(role);
-    await model.findByIdAndUpdate(userId, { fcmToken: token });
 
     return { message: 'FCM token updated' };
   }
@@ -632,20 +722,26 @@ export class AuthService implements OnModuleInit {
       newPassword?: string;
     },
   ) {
-    const model = this.getModelByRole(role);
-    const user = await model.findById(userId);
+    const user = await this.findUserByIdAndRole(userId, role);
     if (!user) {
       throw new NotFoundException('User not found');
     }
 
-    const updates: any = {};
+    const updates: Record<string, any> = {};
 
     if (dto.fullName) {
-      updates.fullName = dto.fullName;
+      if (role === 'company') {
+        updates.companyName = dto.fullName;
+      } else {
+        updates.fullName = dto.fullName;
+      }
     }
 
     if (dto.email && dto.email.toLowerCase() !== user.email) {
-      const existing = await model.findOne({ email: dto.email.toLowerCase() });
+      const existing = await this.findUserByEmailAndRole(
+        dto.email.toLowerCase(),
+        role,
+      );
       if (existing) {
         throw new ConflictException('Email already in use');
       }
@@ -668,16 +764,192 @@ export class AuthService implements OnModuleInit {
       updates.passwordHash = await bcrypt.hash(dto.newPassword, 12);
     }
 
-    const updatedUser = await model
-      .findByIdAndUpdate(userId, { $set: updates }, { new: true })
-      .select('-passwordHash -refreshTokenHash');
+    let updated: any;
+    if (role === 'passenger') {
+      updated = await this.prisma.passenger.update({
+        where: { id: userId },
+        data: updates,
+      });
+    } else if (role === 'driver') {
+      updated = await this.prisma.driver.update({
+        where: { id: userId },
+        data: updates,
+      });
+    } else if (role === 'company') {
+      updated = await this.prisma.busCompany.update({
+        where: { id: userId },
+        data: updates,
+      });
+    } else if (role === 'admin') {
+      updated = await this.prisma.admin.update({
+        where: { id: userId },
+        data: updates,
+      });
+    } else {
+      throw new ForbiddenException('Invalid role');
+    }
 
-    return { message: 'Profile updated successfully', user: updatedUser };
+    const safeUpdated = this.stripSensitiveFields(updated);
+
+    return {
+      message: 'Profile updated successfully',
+      user: safeUpdated,
+    };
   }
 
-  // ──────────────────────────────────────────────
-  // PRIVATE HELPERS
-  // ──────────────────────────────────────────────
+  async updateNfcCard(passengerId: string, nfcUid: string | null) {
+    const passenger = await this.prisma.passenger.findUnique({
+      where: { id: passengerId },
+    });
+    if (!passenger) {
+      throw new NotFoundException('Passenger not found');
+    }
+
+    const normalized = nfcUid ? nfcUid.trim() : null;
+    if (normalized) {
+      const existing = await this.prisma.passenger.findFirst({
+        where: { nfcUid: normalized, NOT: { id: passengerId } },
+      });
+      if (existing) {
+        throw new ConflictException(
+          'This NFC card UID is already linked to another account',
+        );
+      }
+    }
+
+    const updated = await this.prisma.passenger.update({
+      where: { id: passengerId },
+      data: { nfcUid: normalized || null },
+    });
+
+    return {
+      message: normalized
+        ? 'NFC card linked successfully'
+        : 'NFC card unlinked successfully',
+      nfcUid: updated.nfcUid ?? null,
+    };
+  }
+
+  async forgotPassword(
+    email: string,
+    role: 'passenger' | 'driver' | 'company' = 'passenger',
+  ) {
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await this.findUserByEmailAndRole(normalizedEmail, role);
+    const genericMessage =
+      'If an account matches that email, a password reset token has been generated.';
+
+    if (!user) {
+      return { message: genericMessage };
+    }
+
+    const passwordVersion = createHash('sha256')
+      .update(String(user.passwordHash || ''))
+      .digest('hex')
+      .slice(0, 16);
+
+    const resetSecret = this.getResetTokenSecret();
+
+    const resetToken = await this.jwtService.signAsync(
+      {
+        sub: user.id,
+        role,
+        purpose: 'password_reset',
+        v: passwordVersion,
+      },
+      { secret: resetSecret, expiresIn: '15m' },
+    );
+
+    const isProd = this.configService.get<string>('NODE_ENV') === 'production';
+    return {
+      message: genericMessage,
+      ...(isProd ? {} : { devResetToken: resetToken }),
+    };
+  }
+
+  private getResetTokenSecret(): string {
+    const secret = this.configService.get<string>('JWT_ACCESS_SECRET')?.trim();
+    if (!secret) {
+      throw new InternalServerErrorException(
+        'JWT_ACCESS_SECRET is not configured for password reset tokens',
+      );
+    }
+    return secret;
+  }
+
+  async resetPassword(token: string, newPassword: string) {
+    const resetSecret = this.getResetTokenSecret();
+
+    let payload: {
+      sub: string;
+      role: 'passenger' | 'driver' | 'company';
+      purpose?: string;
+      v?: string;
+    };
+    try {
+      payload = await this.jwtService.verifyAsync(token, {
+        secret: resetSecret,
+      });
+    } catch {
+      throw new BadRequestException('Invalid or expired password reset token');
+    }
+
+    if (payload.purpose !== 'password_reset' || !payload.sub || !payload.role) {
+      throw new BadRequestException('Invalid password reset token');
+    }
+
+    const user = await this.findUserByIdAndRole(payload.sub, payload.role);
+    if (!user) {
+      throw new NotFoundException('Account not found');
+    }
+
+    const expectedVersion = createHash('sha256')
+      .update(String(user.passwordHash || ''))
+      .digest('hex')
+      .slice(0, 16);
+
+    if (payload.v !== expectedVersion) {
+      throw new BadRequestException(
+        'This password reset token has already been used or invalidated',
+      );
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    if (payload.role === 'passenger') {
+      await this.prisma.passenger.update({
+        where: { id: user.id },
+        data: { passwordHash, refreshTokenHash: null },
+      });
+    } else if (payload.role === 'driver') {
+      await this.prisma.driver.update({
+        where: { id: user.id },
+        data: { passwordHash, refreshTokenHash: null },
+      });
+    } else if (payload.role === 'company') {
+      await this.prisma.busCompany.update({
+        where: { id: user.id },
+        data: { passwordHash, refreshTokenHash: null },
+      });
+    } else if (payload.role === ('admin' as string)) {
+      await this.prisma.admin.update({
+        where: { id: user.id },
+        data: { passwordHash, refreshTokenHash: null },
+      });
+    }
+
+    return { message: 'Password has been reset successfully' };
+  }
+
+  private stripSensitiveFields(user: Record<string, any>): Record<string, any> {
+    const safeUser: Record<string, any> = {};
+    for (const [key, value] of Object.entries(user)) {
+      if (key !== 'passwordHash' && key !== 'refreshTokenHash') {
+        safeUser[key] = value;
+      }
+    }
+    safeUser._id = safeUser.id;
+    return safeUser;
+  }
 
   private async generateTokens(userId: string, role: JwtPayload['role']) {
     const payload: JwtPayload = { sub: userId, role };
@@ -709,18 +981,62 @@ export class AuthService implements OnModuleInit {
     role: string,
   ) {
     const hash = await bcrypt.hash(refreshToken, 12);
-    const model = this.getModelByRole(role);
-    await model.findByIdAndUpdate(userId, { refreshTokenHash: hash });
+    if (role === 'passenger') {
+      await this.prisma.passenger.update({
+        where: { id: userId },
+        data: { refreshTokenHash: hash },
+      });
+    } else if (role === 'driver') {
+      await this.prisma.driver.update({
+        where: { id: userId },
+        data: { refreshTokenHash: hash },
+      });
+    } else if (role === 'company') {
+      await this.prisma.busCompany.update({
+        where: { id: userId },
+        data: { refreshTokenHash: hash },
+      });
+    } else if (role === 'admin') {
+      await this.prisma.admin.update({
+        where: { id: userId },
+        data: { refreshTokenHash: hash },
+      });
+    } else {
+      throw new ForbiddenException('Invalid role');
+    }
   }
 
-  private getModelByRole(role: string): Model<any> {
+  private async findUserByIdAndRole(
+    userId: string,
+    role: string,
+  ): Promise<any> {
     switch (role) {
       case 'passenger':
-        return this.passengerModel;
+        return this.prisma.passenger.findUnique({ where: { id: userId } });
       case 'driver':
-        return this.driverModel;
+        return this.prisma.driver.findUnique({ where: { id: userId } });
       case 'company':
-        return this.busCompanyModel;
+        return this.prisma.busCompany.findUnique({ where: { id: userId } });
+      case 'admin':
+        return this.prisma.admin.findUnique({ where: { id: userId } });
+      default:
+        throw new ForbiddenException('Invalid role');
+    }
+  }
+
+  private async findUserByEmailAndRole(
+    email: string,
+    role: string,
+  ): Promise<any> {
+    switch (role) {
+      case 'passenger':
+        return this.prisma.passenger.findUnique({ where: { email } });
+      case 'driver':
+        return this.prisma.driver.findUnique({ where: { email } });
+      case 'company':
+        return this.prisma.busCompany.findUnique({ where: { email } });
+      case 'admin':
+        return this.prisma.admin.findUnique({ where: { email } });
       default:
         throw new ForbiddenException('Invalid role');
     }

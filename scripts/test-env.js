@@ -1,20 +1,42 @@
-const mongoose = require('mongoose');
+const { PrismaClient } = require('@prisma/client');
 require('dotenv').config();
 const https = require('https');
 
 async function testConnection() {
   console.log('=== SMART TRANSIT SYSTEM: ENV DIAGNOSTICS ===\n');
 
-  // 1. MONGODB TEST
+  // 1. POSTGRESQL (PRISMA) TEST
   const useProd = process.env.USE_PROD_DB === 'true';
-  const uri = useProd ? process.env.MONGODB_URI_PROD : process.env.MONGODB_URI_DEV;
-  console.log(`[MongoDB] Connecting to ${useProd ? 'PRODUCTION' : 'DEVELOPMENT'} database...`);
-  try {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 5000 });
-    console.log('✅ [MongoDB] Connection successful!');
-    await mongoose.disconnect();
-  } catch (error) {
-    console.error('❌ [MongoDB] Connection failed:', error.message);
+  const dbUrl = useProd
+    ? process.env.DATABASE_URL_PROD || process.env.DATABASE_URL
+    : process.env.DATABASE_URL;
+  console.log(
+    `[PostgreSQL] Connecting to ${useProd ? 'PRODUCTION' : 'DEVELOPMENT'} database...`,
+  );
+
+  if (!dbUrl) {
+    console.error('❌ [PostgreSQL] DATABASE_URL is not set in .env.');
+  } else {
+    const prisma = new PrismaClient({
+      datasources: { db: { url: dbUrl } },
+    });
+    try {
+      await prisma.$connect();
+      await prisma.$queryRaw`SELECT 1`;
+      const [passengers, companies, drivers, routes] = await Promise.all([
+        prisma.passenger.count(),
+        prisma.busCompany.count(),
+        prisma.driver.count(),
+        prisma.route.count(),
+      ]);
+      console.log(
+        `✅ [PostgreSQL] Connection successful! (Passengers: ${passengers}, Companies: ${companies}, Drivers: ${drivers}, Routes: ${routes})`,
+      );
+    } catch (error) {
+      console.error('❌ [PostgreSQL] Connection failed:', error.message);
+    } finally {
+      await prisma.$disconnect();
+    }
   }
 
   // 2. REDIS TEST

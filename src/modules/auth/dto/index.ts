@@ -5,3 +5,6 @@ export { RefreshTokenDto } from './refresh-token.dto';
 export { UpdateFcmTokenDto } from './update-fcm-token.dto';
 export { RegisterCompanyDto } from './register-company.dto';
 export { LoginCompanyDto } from './login-company.dto';
+export { UpdateNfcCardDto } from './update-nfc-card.dto';
+export { ForgotPasswordDto } from './forgot-password.dto';
+export { ResetPasswordDto } from './reset-password.dto';

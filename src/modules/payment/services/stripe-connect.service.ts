@@ -24,16 +24,24 @@ export class StripeConnectService {
     });
   }
 
-  async createPaymentIntent(amount: number, customerId?: string) {
+  async createPaymentIntent(
+    amount: number,
+    customerId?: string,
+    currency = 'lkr',
+    metadata: Record<string, any> = {},
+    stripeCustomerId?: string | null,
+  ) {
     try {
       const paymentIntent = await this.stripe.paymentIntents.create({
         amount: Math.round(amount * 100), // Convert to cents (or lowest denomination)
-        currency: 'lkr',
+        currency: (currency || 'lkr').toLowerCase(),
+        ...(stripeCustomerId ? { customer: stripeCustomerId } : {}),
         automatic_payment_methods: {
           enabled: true,
         },
         metadata: {
-          passengerId: customerId || '', // Store the passenger ID here!
+          ...metadata,
+          passengerId: customerId || '', // Always preserve authoritative passenger ID
         },
       });
 
@@ -45,6 +53,35 @@ export class StripeConnectService {
       this.logger.error('Failed to create PaymentIntent', error);
       throw new InternalServerErrorException('Failed to initialize payment');
     }
+  }
+
+  async createCustomer(email: string, name: string, passengerId: string): Promise<string> {
+    const customer = await this.stripe.customers.create({
+      email,
+      name,
+      metadata: { passengerId },
+    });
+    return customer.id as string;
+  }
+
+  async createExpressAccount(email: string, companyName: string, companyId: string): Promise<string> {
+    const account = await this.stripe.accounts.create({
+      type: 'express',
+      email,
+      business_profile: { name: companyName },
+      metadata: { companyId },
+    });
+    return account.id as string;
+  }
+
+  async createAccountLink(accountId: string, refreshUrl: string, returnUrl: string): Promise<string> {
+    const link = await this.stripe.accountLinks.create({
+      account: accountId,
+      refresh_url: refreshUrl,
+      return_url: returnUrl,
+      type: 'account_onboarding',
+    });
+    return link.url as string;
   }
 
   constructWebhookEvent(rawBody: Buffer, signature: string): any {
@@ -72,18 +109,31 @@ export class StripeConnectService {
     }
   }
 
-  async createTransfer(amount: number, stripeConnectAccountId: string, description?: string, options?: any) {
+  async createTransfer(
+    amount: number,
+    stripeConnectAccountId: string,
+    description?: string,
+    options?: any,
+  ) {
     try {
-      const transfer = await this.stripe.transfers.create({
-        amount: Math.round(amount * 100), // Convert LKR to cents
-        currency: 'lkr',
-        destination: stripeConnectAccountId,
-        description: description || 'Daily passenger fare payout',
-      }, options);
+      const transfer = await this.stripe.transfers.create(
+        {
+          amount: Math.round(amount * 100), // Convert LKR to cents
+          currency: 'lkr',
+          destination: stripeConnectAccountId,
+          description: description || 'Daily passenger fare payout',
+        },
+        options,
+      );
       return transfer;
     } catch (error) {
-      this.logger.error(`Failed to create Stripe transfer to ${stripeConnectAccountId}`, error);
-      throw new InternalServerErrorException(`Failed to execute payout transfer: ${error.message}`);
+      this.logger.error(
+        `Failed to create Stripe transfer to ${stripeConnectAccountId}`,
+        error,
+      );
+      throw new InternalServerErrorException(
+        `Failed to execute payout transfer: ${error.message}`,
+      );
     }
   }
 }

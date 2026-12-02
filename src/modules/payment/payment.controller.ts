@@ -7,11 +7,12 @@ import {
   UseGuards,
   Headers,
   BadRequestException,
+  ForbiddenException,
   Logger,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
-import { Request } from 'express';
+import { ConfigService } from '@nestjs/config';
 import { JwtAuthGuard } from '../../core/guards/jwt-auth.guard';
 import { RolesGuard } from '../../core/guards/roles.guard';
 import { Roles } from '../../core/decorators/roles.decorator';
@@ -19,6 +20,9 @@ import { StripeConnectService } from './services/stripe-connect.service';
 import { WalletLedgerService } from './services/wallet-ledger.service';
 import { PaymentService } from './payment.service';
 import { CreateIntentDto } from './dtos/create-intent.dto';
+import { SandboxCreditDto } from './dtos/sandbox-credit.dto';
+import { CreatePayHereInitDto } from './dtos/create-payhere-init.dto';
+import { PayHereWebhookPayload } from './services/payhere.service';
 
 @Controller()
 export class PaymentController {
@@ -28,6 +32,7 @@ export class PaymentController {
     private readonly stripeService: StripeConnectService,
     private readonly walletService: WalletLedgerService,
     private readonly paymentService: PaymentService,
+    private readonly configService: ConfigService,
   ) {}
 
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -39,20 +44,72 @@ export class PaymentController {
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('driver')
+  @Get('payment/driver/daily-summary')
+  async getDriverDailySummary(@Req() req: any) {
+    const driverId = req.user.userId;
+    return this.paymentService.getDriverDailySummary(driverId);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('company')
+  @Get('payment/company/onboard')
+  async onboardCompany(@Req() req: any) {
+    const companyId = req.user.userId;
+    return this.paymentService.createCompanyOnboardingLink(companyId);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('passenger', 'company')
   @Post('payment/intent')
   @HttpCode(HttpStatus.OK)
-  async createPaymentIntent(@Body() createIntentDto: CreateIntentDto, @Req() req: any) {
+  async createPaymentIntent(
+    @Body() createIntentDto: CreateIntentDto,
+    @Req() req: any,
+  ) {
     const passengerId = req.user.userId;
     const { amount, currency, metadata } = createIntentDto;
-    const intent = await this.paymentService.createPaymentIntent(amount, currency || 'usd', metadata || {}, passengerId);
+    const intent = await this.paymentService.createPaymentIntent(
+      amount,
+      currency || 'lkr',
+      metadata || {},
+      passengerId,
+    );
     return intent;
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('passenger')
+  @Post('payment/payhere/init')
+  @HttpCode(HttpStatus.OK)
+  async initPayHerePayment(@Body() dto: CreatePayHereInitDto, @Req() req: any) {
+    const passengerId = req.user.userId;
+    return this.paymentService.initPayHereCheckout(
+      passengerId,
+      dto.amount,
+      dto.currency || 'LKR',
+      dto.platform || 'WEB',
+    );
+  }
+
+  @Post('webhooks/payhere')
+  @HttpCode(HttpStatus.OK)
+  async handlePayHereWebhook(@Req() req: any) {
+    const payload = (req.body || {}) as PayHereWebhookPayload;
+    const outcome = await this.paymentService.handlePayHereWebhook(payload);
+    return { received: true, ...outcome };
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('passenger')
   @Post('payment/sandbox-credit')
-  async sandboxCredit(@Body() dto: { amount: number }, @Req() req: any) {
+  async sandboxCredit(@Body() dto: SandboxCreditDto, @Req() req: any) {
+    if (this.configService.get<string>('NODE_ENV') === 'production') {
+      throw new ForbiddenException(
+        'Sandbox credit endpoint is disabled in production',
+      );
+    }
+
     const passengerId = req.user.userId;
     await this.walletService.creditFromTopUp(
       passengerId,
@@ -78,7 +135,7 @@ export class PaymentController {
     let event;
     try {
       event = this.stripeService.constructWebhookEvent(req.rawBody, signature);
-    } catch (err) {
+    } catch (err: any) {
       throw new BadRequestException(`Webhook Error: ${err.message}`);
     }
 
@@ -105,7 +162,36 @@ export class PaymentController {
         }
         break;
       }
-      // ... handle other event types
+      case 'payment_intent.payment_failed': {
+        const paymentIntent = event.data.object;
+        this.logger.warn(
+          `PaymentIntent ${paymentIntent.id} failed: ${paymentIntent.last_payment_error?.message || 'unknown reason'}`,
+        );
+        break;
+      }
+      case 'account.updated': {
+        const account = event.data.object;
+        const isOnboarded = Boolean(
+          account?.charges_enabled && account?.payouts_enabled,
+        );
+        if (account?.id) {
+          await this.walletService.syncStripeConnectAccount(
+            account.id,
+            isOnboarded,
+          );
+        }
+        break;
+      }
+      case 'charge.refunded': {
+        const charge = event.data.object;
+        if (charge?.payment_intent) {
+          await this.walletService.handleStripeChargeRefund(
+            String(charge.payment_intent),
+            Number(charge.amount_refunded ?? 0) / 100,
+          );
+        }
+        break;
+      }
       default:
         this.logger.log(`Unhandled event type ${event.type}`);
     }

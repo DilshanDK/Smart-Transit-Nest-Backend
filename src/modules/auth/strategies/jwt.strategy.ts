@@ -4,8 +4,8 @@ import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 
 export interface JwtPayload {
-  sub: string; // userId (MongoDB _id)
-  role: 'passenger' | 'driver' | 'company';
+  sub: string;
+  role: 'passenger' | 'driver' | 'company' | 'admin';
 }
 
 @Injectable()

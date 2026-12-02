@@ -1,0 +1,265 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum JourneyStatus {
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+}
+
+enum CalculationMethod {
+  GOOGLE_MAPS
+  ELAPSED_TIME_FALLBACK
+}
+
+enum TransactionType {
+  WALLET_TOPUP
+  JOURNEY_DEDUCTION
+  COMPANY_PAYOUT
+}
+
+enum PaymentProvider {
+  STRIPE
+  PAYHERE
+  SANDBOX
+}
+
+enum TransactionStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+enum PayoutMethod {
+  STRIPE_CONNECT
+  BANK_TRANSFER
+}
+
+enum PayoutStatus {
+  PENDING
+  SETTLED
+}
+
+model Passenger {
+  id               String        @id @default(uuid()) @db.Uuid
+  passengerId      String        @unique @map("passenger_id")
+  email            String        @unique
+  fullName         String        @map("full_name")
+  passwordHash     String        @map("password_hash")
+  nfcUid           String?       @unique @map("nfc_uid")
+  walletBalance    Decimal       @default(0) @map("wallet_balance") @db.Decimal(12, 2)
+  stripeCustomerId String?       @map("stripe_customer_id")
+  googleId         String?       @map("google_id")
+  appleId          String?       @map("apple_id")
+  refreshTokenHash String?       @map("refresh_token_hash")
+  fcmToken         String?       @map("fcm_token")
+  createdAt        DateTime      @default(now()) @map("created_at")
+  updatedAt        DateTime      @updatedAt @map("updated_at")
+
+  journeys         Journey[]
+  transactions     Transaction[]
+
+  @@map("passengers")
+}
+
+model BusCompany {
+  id                     String        @id @default(uuid()) @db.Uuid
+  companyId              String        @unique @map("company_id")
+  companyName            String        @map("company_name")
+  email                  String        @unique
+  passwordHash           String        @map("password_hash")
+  stripeConnectAccountId String?       @map("stripe_connect_account_id")
+  pendingLedgerBalance   Decimal       @default(0) @map("pending_ledger_balance") @db.Decimal(12, 2)
+  isOnboarded            Boolean       @default(false) @map("is_onboarded")
+  googleId               String?       @map("google_id")
+  refreshTokenHash       String?       @map("refresh_token_hash")
+  bankName               String?       @map("bank_name")
+  branchName             String?       @map("branch_name")
+  accountNumber          String?       @map("account_number")
+  accountHolderName      String?       @map("account_holder_name")
+  isBankVerified         Boolean       @default(false) @map("is_bank_verified")
+  createdAt              DateTime      @default(now()) @map("created_at")
+  updatedAt              DateTime      @updatedAt @map("updated_at")
+
+  drivers                Driver[]
+  transactions           Transaction[]
+  payouts                Payout[]
+
+  @@map("bus_companies")
+}
+
+model Driver {
+  id                     String      @id @default(uuid()) @db.Uuid
+  driverId               String      @unique @map("driver_id")
+  email                  String      @unique
+  fullName               String      @map("full_name")
+  passwordHash           String      @map("password_hash")
+  licenseNumber          String      @map("license_number")
+  companyId              String?     @map("company_id") @db.Uuid
+  isOnShift              Boolean     @default(false) @map("is_on_shift")
+  currentBusRegistration String?     @map("current_bus_registration")
+  assignedRouteId        String?     @map("assigned_route_id")
+  refreshTokenHash       String?     @map("refresh_token_hash")
+  fcmToken               String?     @map("fcm_token")
+  googleId               String?     @map("google_id")
+  createdAt              DateTime    @default(now()) @map("created_at")
+  updatedAt              DateTime    @updatedAt @map("updated_at")
+
+  company                BusCompany? @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  journeys               Journey[]
+
+  @@index([companyId])
+  @@index([licenseNumber])
+  @@map("drivers")
+}
+
+model Route {
+  id              String      @id @default(uuid()) @db.Uuid
+  routeId         String      @unique @map("route_id")
+  routeName       String      @map("route_name")
+  startTerminal   String      @map("start_terminal")
+  endTerminal     String      @map("end_terminal")
+  baseFare        Decimal     @map("base_fare") @db.Decimal(10, 2)
+  ratePerKm       Decimal     @map("rate_per_km") @db.Decimal(10, 2)
+  pathCoordinates Json        @default("[]") @map("path_coordinates")
+  createdAt       DateTime    @default(now()) @map("created_at")
+  updatedAt       DateTime    @updatedAt @map("updated_at")
+
+  stops           RouteStop[]
+
+  @@map("routes")
+}
+
+model RouteStop {
+  id                String  @id @default(uuid()) @db.Uuid
+  routeRefId        String  @map("route_ref_id") @db.Uuid
+  name              String
+  distanceFromStart Float   @map("distance_from_start")
+  latitude          Float
+  longitude         Float
+  sortOrder         Int     @default(0) @map("sort_order")
+
+  route             Route   @relation(fields: [routeRefId], references: [id], onDelete: Cascade)
+
+  @@index([routeRefId, sortOrder])
+  @@map("route_stops")
+}
+
+model Journey {
+  id                   String            @id @default(uuid()) @db.Uuid
+  passengerId          String            @map("passenger_id") @db.Uuid
+  driverId             String            @map("driver_id") @db.Uuid
+  routeId              String            @map("route_id")
+  startLat             Float             @map("start_lat")
+  startLng             Float             @map("start_lng")
+  endLat               Float?            @map("end_lat")
+  endLng               Float?            @map("end_lng")
+  startTimestamp       DateTime          @default(now()) @map("start_timestamp")
+  endTimestamp         DateTime?         @map("end_timestamp")
+  distanceKm           Float?            @map("distance_km")
+  fareCalculated       Decimal?          @map("fare_calculated") @db.Decimal(12, 2)
+  status               JourneyStatus     @default(IN_PROGRESS)
+  paymentTransactionId String?           @map("payment_transaction_id") @db.Uuid
+  calculationMethod    CalculationMethod @default(ELAPSED_TIME_FALLBACK) @map("calculation_method")
+  createdAt            DateTime          @default(now()) @map("created_at")
+  updatedAt            DateTime          @updatedAt @map("updated_at")
+
+  passenger            Passenger         @relation(fields: [passengerId], references: [id], onDelete: Restrict)
+  driver               Driver            @relation(fields: [driverId], references: [id], onDelete: Restrict)
+  transactions         Transaction[]
+
+  @@index([passengerId, status])
+  @@index([driverId, status])
+  @@index([startTimestamp])
+  @@map("journeys")
+}
+
+model Transaction {
+  id                    String            @id @default(uuid()) @db.Uuid
+  type                  TransactionType
+  paymentProvider       PaymentProvider?  @map("payment_provider")
+  status                TransactionStatus @default(SUCCEEDED)
+  amount                Decimal           @db.Decimal(12, 2)
+  passengerId           String?           @map("passenger_id") @db.Uuid
+  companyId             String?           @map("company_id") @db.Uuid
+  journeyId             String?           @map("journey_id") @db.Uuid
+  stripePaymentIntentId String?           @unique @map("stripe_payment_intent_id")
+  stripeTransferId      String?           @map("stripe_transfer_id")
+  orderId               String?           @unique @map("order_id")
+  payherePaymentId      String?           @map("payhere_payment_id")
+  createdAt             DateTime          @default(now()) @map("created_at")
+  updatedAt             DateTime          @updatedAt @map("updated_at")
+
+  passenger             Passenger?        @relation(fields: [passengerId], references: [id], onDelete: SetNull)
+  company               BusCompany?       @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  journey               Journey?          @relation(fields: [journeyId], references: [id], onDelete: SetNull)
+
+  @@index([passengerId, createdAt])
+  @@index([companyId, createdAt])
+  @@map("transactions")
+}
+
+model LiveTrack {
+  id            String   @id @default(uuid()) @db.Uuid
+  driverId      String   @unique @map("driver_id")
+  routeId       String   @map("route_id")
+  busNumber     String?  @map("bus_number")
+  latitude      Float
+  longitude     Float
+  speed         Float    @default(0)
+  heading       Float    @default(0)
+  status        String   @default("ACTIVE")
+  etaToNextStop Float?   @map("eta_to_next_stop")
+  direction     String   @default("FORWARD")
+  origin        String?
+  destination   String?
+  lastUpdated   DateTime @default(now()) @map("last_updated")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@index([routeId, lastUpdated])
+  @@map("live_tracks")
+}
+
+model Admin {
+  id               String   @id @default(uuid()) @db.Uuid
+  adminId          String   @unique @map("admin_id")
+  email            String   @unique
+  fullName         String   @map("full_name")
+  passwordHash     String   @map("password_hash")
+  refreshTokenHash String?  @map("refresh_token_hash")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  payoutsSettled   Payout[]
+
+  @@map("admins")
+}
+
+model Payout {
+  id                 String       @id @default(uuid()) @db.Uuid
+  companyId          String       @map("company_id") @db.Uuid
+  method             PayoutMethod
+  status             PayoutStatus @default(PENDING)
+  grossAmount        Decimal      @map("gross_amount") @db.Decimal(12, 2)
+  platformCommission Decimal      @map("platform_commission") @db.Decimal(12, 2)
+  netPayoutAmount    Decimal      @map("net_payout_amount") @db.Decimal(12, 2)
+  bankReferenceId    String?      @map("bank_reference_id")
+  stripeTransferId   String?      @map("stripe_transfer_id")
+  settledAt          DateTime?    @map("settled_at")
+  settledByAdminId   String?      @map("settled_by_admin_id") @db.Uuid
+  createdAt          DateTime     @default(now()) @map("created_at")
+  updatedAt          DateTime     @updatedAt @map("updated_at")
+
+  company            BusCompany   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  settledByAdmin     Admin?       @relation(fields: [settledByAdminId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, status])
+  @@map("payouts")
+}

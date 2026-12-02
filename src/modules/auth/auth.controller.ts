@@ -17,6 +17,9 @@ import {
   UpdateFcmTokenDto,
   RegisterCompanyDto,
   LoginCompanyDto,
+  UpdateNfcCardDto,
+  ForgotPasswordDto,
+  ResetPasswordDto,
 } from './dto';
 import { JwtAuthGuard } from '../../core/guards/jwt-auth.guard';
 import { RolesGuard } from '../../core/guards/roles.guard';
@@ -98,6 +101,27 @@ export class AuthController {
   }
 
   // ──────────────────────────────────────────────
+  // SUPER ADMIN ENDPOINTS
+  // ──────────────────────────────────────────────
+
+  @Post('admin/login')
+  @HttpCode(HttpStatus.OK)
+  async loginAdmin(@Body() dto: LoginPassengerDto) {
+    return this.authService.loginAdmin(dto);
+  }
+
+  @Post('admin/refresh')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('admin')
+  async refreshAdmin(
+    @CurrentUser('userId') userId: string,
+    @Body() dto: RefreshTokenDto,
+  ) {
+    return this.authService.refreshTokens(userId, 'admin', dto);
+  }
+
+  // ──────────────────────────────────────────────
   // DRIVER ENDPOINTS
   // ──────────────────────────────────────────────
 
@@ -173,5 +197,28 @@ export class AuthController {
     @Body() dto: UpdateFcmTokenDto,
   ) {
     return this.authService.updateFcmToken(userId, role, dto.token);
+  }
+
+  @Patch('nfc-card')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('passenger')
+  async updateNfcCard(
+    @CurrentUser('userId') userId: string,
+    @Body() dto: UpdateNfcCardDto,
+  ) {
+    return this.authService.updateNfcCard(userId, dto.nfcUid ?? null);
+  }
+
+  @Post('forgot-password')
+  @HttpCode(HttpStatus.OK)
+  async forgotPassword(@Body() dto: ForgotPasswordDto) {
+    return this.authService.forgotPassword(dto.email, dto.role || 'passenger');
+  }
+
+  @Post('reset-password')
+  @HttpCode(HttpStatus.OK)
+  async resetPassword(@Body() dto: ResetPasswordDto) {
+    return this.authService.resetPassword(dto.token, dto.newPassword);
   }
 }
